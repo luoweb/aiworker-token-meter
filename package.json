@@ -30,7 +30,7 @@
     "contributes": {
       "panel": {
         "id": "token-meter",
-        "name": "Token Meter",
+        "name": "令牌用量",
         "icon": "line-chart",
         "entry": "panel/index.html"
       },
