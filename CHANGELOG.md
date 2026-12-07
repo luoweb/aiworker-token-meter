@@ -2,6 +2,15 @@
 
 Every release of Token Meter, newest first; one line per change, grouped by area — what shipped in that tag.
 
+## [2.1.1] - 2026-12-07
+
+### Fixed
+
+- Kept live `charsPerToken` calibration uncapped across tool-call inputs (while keeping the 3 s rate window capped at 200 chars/call), skipped calibration on unstreamed tool calls, and clamped ratios above 1 unless the provider explicitly reported reasoning tokens — stopping `LIVE` t/s from spiking 8–12× above real per-step rates.
+- Changed the `LIVE` turn readout from `turn.consumed` (`IN + CACHE + OUT`) to `turn.tokens` (generated output + reasoning tokens).
+- Estimated streamed and historical `reasoning` characters into `Think` (splitting them out of `output` without double-counting `Total out`, `Consumed`, or `cost`) when a provider such as Basalt (`qwen4-35b-a3b`) omits `usage.completion_tokens_details.reasoning_tokens`.
+- Updated `collector-test.mjs` session discovery to walk nested `managed-opencode/<scope>/<pid>.json` paths used by OpenChamber 2.9.0.
+
 ## [2.1.0] - 2026-11-26
 
 ### Added

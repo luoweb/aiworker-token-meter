@@ -1738,10 +1738,11 @@ function render(data) {
   paintSubsDetail(members, subagents.count ?? 0);
 
   const lastStep = data.live?.lastStep;
-  // What the turn has consumed so far, not what the last step generated: the
-  // line answers "what did this turn cost", and the step answers a different one.
-  const turnConsumed = Number.isFinite(data.turn?.consumed) ? data.turn.consumed : null;
-  const consumedText = turnConsumed === null ? '' : ` · ${compact(turnConsumed)} tok`;
+  // The tokens the turn generated (output + reasoning), not its whole bill: the
+  // line answers "what did this turn produce", and the step answers a different
+  // one. Never fall back to consumed — that reads IN+CACHE+OUT and overstates it.
+  const turnTokens = Number.isFinite(data.turn?.tokens) ? data.turn.tokens : null;
+  const tokensText = turnTokens === null ? '' : ` · ${compact(turnTokens)} tok`;
   // Only name the owner when there is somebody else in the tree to tell apart.
   const lastSub = lastStep?.sub ? ' · subagent' : (data.subagents?.count ?? 0) > 0 ? ' · main' : '';
   const lastCost = typeof data.cost?.lastTurn === 'number' ? ` · ${money4(data.cost.lastTurn)}` : '';
@@ -1750,12 +1751,12 @@ function render(data) {
     // Classify the digits on screen, exactly like the headline, so a 19.6 t/s
     // step printed as "20" is not coloured as a slow rate.
     ui.lastRate.dataset.tier = speedTier(Math.round(lastStep.tps));
-    ui.lastRest.textContent = ` · ${seconds(lastStep.ms)}${consumedText}${lastSub}${lastCost}`;
+    ui.lastRest.textContent = ` · ${seconds(lastStep.ms)}${tokensText}${lastSub}${lastCost}`;
   } else {
     ui.lastRate.textContent = '';
     delete ui.lastRate.dataset.tier;
     ui.lastRest.textContent = lastStep
-      ? `last step ${seconds(lastStep.ms)}${consumedText} · too short to rate${lastSub}${lastCost}`
+      ? `last step ${seconds(lastStep.ms)}${tokensText} · too short to rate${lastSub}${lastCost}`
       : 'no finished step yet';
   }
 

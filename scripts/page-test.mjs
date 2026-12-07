@@ -2420,8 +2420,8 @@ try {
   await panel.set(state({ status: 'streaming', steps: manySteps, stepsKnown: manySteps.length, stepsSeq: 9, turn: { active: true, consumed: 5_500_000, startedAt: Date.now() - 120_000, steps: 3, tokens: 2_000 } }));
   const turnLine = await panel.read();
   check(
-    'UI-40 the last line carries the turn’s consumed tokens',
-    /· 5\.5M tok/.test(turnLine.lastRestText ?? ''),
+    'UI-40 the last line carries the turn’s generated tokens',
+    /· 2\.0k tok/.test(turnLine.lastRestText ?? ''),
     String(turnLine.text).slice(0, 80),
   );
 

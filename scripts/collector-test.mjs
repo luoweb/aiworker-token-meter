@@ -15,10 +15,20 @@ import { speedTier } from '../shared/speed-color.js';
 const MANAGED = path.join(os.homedir(), '.config', 'openchamber', 'managed-opencode');
 
 function discover() {
-  const files = readdirSync(MANAGED)
-    .filter((name) => name.endsWith('.json'))
-    .map((name) => path.join(MANAGED, name))
-    .sort((a, b) => statSync(b).mtimeMs - statSync(a).mtimeMs);
+  // OpenChamber writes the managed server's json under a per-desktop scope
+  // subfolder (`managed-opencode/<scope>/<pid>.json`), so the top level holds no
+  // json at all. Search the whole tree and take the newest one.
+  const files = [];
+  const walk = (dir) => {
+    for (const entry of readdirSync(dir, { withFileTypes: true })) {
+      const full = path.join(dir, entry.name);
+      if (entry.isDirectory()) walk(full);
+      else if (entry.name.endsWith('.json')) files.push(full);
+    }
+  };
+  walk(MANAGED);
+  files.sort((a, b) => statSync(b).mtimeMs - statSync(a).mtimeMs);
+  if (!files.length) throw new Error('no managed OpenCode server json found');
   const managed = JSON.parse(readFileSync(files[0], 'utf8'));
   const env = execFileSync('ps', ['eww', '-p', String(managed.pid)], { encoding: 'utf8' });
   const match = env.match(/OPENCODE_PASSWORD=(\S+)/);
@@ -112,8 +122,20 @@ check(
   `${rows.length} newest steps read, ${snap.totals.steps} in the session`,
 );
 check('input total matches OpenCode', snap.totals.input === expected.input, `${snap.totals.input} vs ${expected.input}`);
-check('output total matches OpenCode', snap.totals.output === expected.output, `${snap.totals.output} vs ${expected.output}`);
-check('reasoning total matches OpenCode', snap.totals.reasoning === expected.reasoning, `${snap.totals.reasoning} vs ${expected.reasoning}`);
+// A provider that reports no reasoning folds it into output; the meter splits it
+// back out, so output and reasoning individually can differ from OpenCode's raw
+// values. The generated total is what stays conserved, and when the provider did
+// report reasoning the split does not apply and both match exactly.
+check(
+  'generated total matches OpenCode (output and reasoning conserved)',
+  snap.totals.generated === expected.output + expected.reasoning,
+  `${snap.totals.generated} vs ${expected.output + expected.reasoning}`,
+);
+check(
+  'output and reasoning match OpenCode when it reported reasoning',
+  expected.reasoning === 0 || (snap.totals.output === expected.output && snap.totals.reasoning === expected.reasoning),
+  `${snap.totals.output}/${snap.totals.reasoning} vs ${expected.output}/${expected.reasoning}`,
+);
 check('cache hit total matches OpenCode', snap.totals.cacheRead === expected.cacheRead, `${snap.totals.cacheRead} vs ${expected.cacheRead}`);
 check('cache write total matches OpenCode', snap.totals.cacheWrite === expected.cacheWrite, `${snap.totals.cacheWrite} vs ${expected.cacheWrite}`);
 check('step count matches', snap.totals.steps === expected.steps, `${snap.totals.steps} vs ${expected.steps}`);
@@ -1619,6 +1641,114 @@ check(
 );
 check('the live step reports its real time to first token', liveSpanStep.ttftMs === 16_983, `${liveSpanStep.ttftMs} ms`);
 
+// ------------------------------------------ calibration guards & reasoning split
+// A tool argument is schema, not thought: past TOOL_CHARS_MAX it stops saying
+// anything about generation speed, so the rolling rate window stays capped. But
+// the calibration total must NOT be capped, or a 10k-char write call (~2500
+// output tokens against 200 counted chars) poisons the ratio and the next step's
+// live rate spikes. The clamp only passes one token per char when the provider
+// explicitly reported reasoning; otherwise a high ratio means chars are missing.
+
+// regression: a large tool input must not poison the calibration ratio
+const bigTool = createCollector('ses_big_tool');
+const bigAt = Date.now();
+const emitBig = (type, data, offset = 0) =>
+  applyEvent(bigTool, { type, created: bigAt + offset, data: { sessionID: 'ses_big_tool', ...data } });
+emitBig('session.execution.started', {});
+emitBig('session.step.started', { assistantMessageID: 'msg_big', started: bigAt });
+emitBig('session.tool.input.delta', { assistantMessageID: 'msg_big', id: 'call_big', delta: 'a'.repeat(4000) }, 100);
+emitBig(
+  'session.step.ended',
+  { assistantMessageID: 'msg_big', finish: 'tool-call', cost: 0, tokens: { input: 500, output: 1000, reasoning: 0, cache: { read: 0, write: 0 } } },
+  300,
+);
+const bigWindow = bigTool.chars.reduce((sum, bucket) => sum + bucket.n, 0);
+check('a large tool argument still caps the rate window at 200', bigWindow === 200, `${bigWindow} chars in the window`);
+check('a large tool argument does not poison chars per token above one', bigTool.charsPerToken <= 1, `${bigTool.charsPerToken.toFixed(2)} tokens per char`);
+// The next step's live rate must stay realistic: ~1.1k chars/s × a sane ratio.
+emitBig('session.step.started', { assistantMessageID: 'msg_big2', started: bigAt + 400 });
+for (let i = 0; i < 22; i += 1) emitBig('session.text.delta', { assistantMessageID: 'msg_big2', ordinal: 0, delta: 'x'.repeat(150) }, 500 + i * 100);
+const bigRate = tick(bigTool, bigAt + 2700);
+check('the live rate after a large tool step stays realistic', bigRate < 2000, `${bigRate.toFixed(0)} t/s`);
+
+// regression: a tool that ran without streaming input must not calibrate
+const unstreamedTool = createCollector('ses_unstreamed_tool');
+const unstreamedAt = Date.now();
+const emitUnstreamed = (type, data, offset = 0) =>
+  applyEvent(unstreamedTool, { type, created: unstreamedAt + offset, data: { sessionID: 'ses_unstreamed_tool', ...data } });
+emitUnstreamed('session.execution.started', {});
+emitUnstreamed('session.step.started', { assistantMessageID: 'msg_unst', started: unstreamedAt });
+emitUnstreamed('session.tool.called', { assistantMessageID: 'msg_unst', id: 'call_unst' }, 100);
+emitUnstreamed('session.reasoning.delta', { assistantMessageID: 'msg_unst', ordinal: 0, delta: 'z'.repeat(100) }, 200);
+emitUnstreamed(
+  'session.step.ended',
+  { assistantMessageID: 'msg_unst', finish: 'tool-call', cost: 0, tokens: { input: 100, output: 800, reasoning: 0, cache: { read: 0, write: 0 } } },
+  300,
+);
+check('a tool with no streamed input does not calibrate the ratio', unstreamedTool.charsPerToken <= 1, `${unstreamedTool.charsPerToken.toFixed(2)} tokens per char`);
+
+// regression: reasoning streamed without usage.reasoning is split out of output
+const reasonLive = createCollector('ses_reason_live');
+const reasonAt = Date.now();
+const emitReason = (type, data, offset = 0) =>
+  applyEvent(reasonLive, { type, created: reasonAt + offset, data: { sessionID: 'ses_reason_live', ...data } });
+emitReason('session.execution.started', {});
+emitReason('session.step.started', { assistantMessageID: 'msg_r', started: reasonAt });
+emitReason('session.reasoning.delta', { assistantMessageID: 'msg_r', ordinal: 0, delta: 'z'.repeat(2000) }, 100);
+const liveReason = snapshot(reasonLive, reasonAt + 150).totals.reasoning;
+check('streamed reasoning shows up live before the step ends', liveReason > 0, `${liveReason} reasoning tokens`);
+emitReason('session.text.delta', { assistantMessageID: 'msg_r', ordinal: 1, delta: 'x'.repeat(500) }, 300);
+emitReason(
+  'session.step.ended',
+  { assistantMessageID: 'msg_r', finish: 'stop', cost: 0, tokens: { input: 200, output: 700, reasoning: 0, cache: { read: 0, write: 0 } } },
+  500,
+);
+const settledReason = snapshot(reasonLive, reasonAt + 500);
+check(
+  'a settled reasoning step splits reasoning out of output',
+  settledReason.totals.reasoning > 0 && settledReason.totals.output > 0,
+  `${settledReason.totals.output} out, ${settledReason.totals.reasoning} think`,
+);
+check(
+  'a settled reasoning step does not double-count generated tokens',
+  settledReason.totals.generated === 700 && settledReason.totals.output + settledReason.totals.reasoning === 700,
+  `generated ${settledReason.totals.generated}`,
+);
+const settledWire = settledReason.steps.at(-1);
+check('the split estimate never travels on the wire', settledWire && !('estReasoning' in settledWire), Object.keys(settledWire ?? {}).sort().join(','));
+emitReason('session.usage.updated', { cost: 0, tokens: { input: 200, output: 700, reasoning: 0, cache: { read: 0, write: 0 } } }, 600);
+const usageReason = snapshot(reasonLive, reasonAt + 600);
+check('a usage event does not double-count the split reasoning', usageReason.totals.generated === 700, `generated ${usageReason.totals.generated}`);
+applyRecord(reasonLive, { tokens: { input: 200, output: 700, reasoning: 0, cache: { read: 0, write: 0 } }, cost: 0 });
+const recordReason = snapshot(reasonLive, reasonAt + 650);
+check('a session record does not double-count the split reasoning', recordReason.totals.generated === 700, `generated ${recordReason.totals.generated}`);
+
+// regression: history splits unreported reasoning using the message parts
+const reasonHist = createCollector('ses_reason_hist');
+await loadHistory(reasonHist, async () => ({
+  data: [
+    {
+      id: 'msg_rh',
+      type: 'assistant',
+      time: { created: 1, streamed: 2 },
+      tokens: { input: 200, output: 1000, reasoning: 0, cache: { read: 0, write: 0 } },
+      cost: 0,
+      content: [
+        { type: 'reasoning', text: 'r'.repeat(600) },
+        { type: 'text', text: 'x'.repeat(400) },
+      ],
+    },
+  ],
+  cursor: { next: null },
+}));
+const histReason = snapshot(reasonHist);
+check(
+  'history splits unreported reasoning out of output',
+  histReason.totals.reasoning > 0 && histReason.totals.output > 0,
+  `${histReason.totals.output} out, ${histReason.totals.reasoning} think`,
+);
+check('history keeps generated tokens conserved', histReason.totals.generated === 1000, `generated ${histReason.totals.generated}`);
+
 // ---------------------------------------------------------------- easing
 const frame = 16;
 let up = 0;
@@ -1914,7 +2044,13 @@ await new Promise((resolve) => setTimeout(resolve, 400));
 const ended = await get(`session=${session.id}`);
 check('a finished step adds one chart point', ended.body.steps.length >= snap.steps.length, `${ended.body.steps.length} points`);
 check('the new step carries a measured rate', ended.body.live.lastStep?.tokens === 500, JSON.stringify(ended.body.live.lastStep));
-check('totals follow the usage event', ended.body.totals.output === baseline.output + 500, `${ended.body.totals.output} vs ${baseline.output + 500}`);
+// The split output is raw minus the reasoning estimate, so the conserved
+// generated total is what the usage event must move.
+check(
+  'totals follow the usage event',
+  ended.body.totals.generated === baseline.output + baseline.reasoning + 500,
+  `${ended.body.totals.generated} vs ${baseline.output + baseline.reasoning + 500}`,
+);
 
 // the step list is only sent when the client's sequence is stale
 const seqNow = (await get(`session=${session.id}`)).body.stepsSeq;
